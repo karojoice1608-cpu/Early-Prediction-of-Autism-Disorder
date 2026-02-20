@@ -1,0 +1,12 @@
+venv/
+venv39/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.DS_Store
+.env
+.vscode/
+*.h5
+*.csv
+.ipynb_checkpoints/
