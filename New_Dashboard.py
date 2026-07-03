@@ -3,13 +3,25 @@ import cv2
 from streamlit_option_menu import option_menu
 import numpy as np
 import tensorflow as tf
-from cvzone.FaceDetectionModule import FaceDetector
+try:
+    from cvzone.FaceDetectionModule import FaceDetector as _FaceDetector
+    _CVZONE_OK = True
+except Exception:
+    _CVZONE_OK = False
 from PIL import Image
 import pickle
 from transformers import BertTokenizer, BertForQuestionAnswering
 import torch
 import os
 import tempfile
+import av
+from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration
+
+# STUN servers so WebRTC works across different networks / through ngrok
+_RTC_CONFIG = RTCConfiguration({"iceServers": [
+    {"urls": ["stun:stun.l.google.com:19302"]},
+    {"urls": ["stun:stun1.l.google.com:19302"]},
+]})
 
 
 
@@ -103,8 +115,10 @@ def load_models():
     chatbot_model = BertForQuestionAnswering.from_pretrained("bert-large-uncased-whole-word-masking-finetuned-squad")
 
 
-    detector = FaceDetector()
-
+    try:
+        detector = _FaceDetector() if _CVZONE_OK else None
+    except Exception:
+        detector = None
 
     return image_model, questionnaire_model, tokenizer, chatbot_model, detector
 
@@ -112,6 +126,48 @@ def load_models():
 
 image_model, questionnaire_model, chatbot_tokenizer, chatbot_model, face_detector = load_models()
 
+# Haar cascade — works regardless of mediapipe version
+_haar = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+
+
+def _detect_faces(frame):
+    """Return list of (x, y, w, h) for every face found in frame."""
+    if face_detector is not None:
+        try:
+            _, bboxs = face_detector.findFaces(frame, draw=False)
+            return [b["bbox"] for b in (bboxs or [])]
+        except Exception:
+            pass
+    gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    faces = _haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
+    return [list(map(int, f)) for f in faces]
+
+
+def _annotate_frame(frame, image_model_ref):
+    """Detect faces, run prediction, draw bounding box + label on frame. Returns frame + predictions list."""
+    preds = []
+    for (x, y, w, h) in _detect_faces(frame):
+        face_img = frame[y:y + h, x:x + w]
+        processed = preprocess_face(face_img)
+        if processed is None:
+            continue
+        prediction = image_model_ref.predict(processed, verbose=0)
+        prob = float(prediction[0][0])   # autistic probability
+        preds.append(prob)
+        if prob > 0.5:
+            label = f"Autistic  {prob:.1%}"
+            color = (0, 0, 220)
+        else:
+            label = f"Non-Autistic  {(1 - prob):.1%}"
+            color = (0, 200, 60)
+        # bounding box
+        cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
+        # filled label background for readability
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+        cv2.rectangle(frame, (x, y - th - 10), (x + tw + 6, y), color, -1)
+        cv2.putText(frame, label, (x + 3, y - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+    return frame, preds
 
 
 def get_severity_label(prob, is_autistic=True):
@@ -223,24 +279,8 @@ def image_and_video_analysis_section():
                 ret, frame = cap.read()
                 if not ret:
                     break
-                _, bboxs = face_detector.findFaces(frame, draw=False)
-                if bboxs:
-                    for bbox in bboxs:
-                        x, y, w, h = bbox["bbox"]
-                        face_img = frame[y:y+h, x:x+w]
-                        processed_face = preprocess_face(face_img)
-                        if processed_face is not None:
-                            prediction = image_model.predict(processed_face, verbose=0)
-                            prob = prediction[0][0]
-                            predictions.append(prob)
-                            if prob > 0.5:
-                                label = f"Autistic ({prob:.1%})"
-                                color = (0, 0, 255)
-                            else:
-                                label = f"Non-Autistic ({(1-prob):.1%})"
-                                color = (0, 255, 0)
-                            cv2.rectangle(frame, (x, y), (x+w, y+h), color, 2)
-                            cv2.putText(frame, label, (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                frame, frame_preds = _annotate_frame(frame, image_model)
+                predictions.extend(frame_preds)
                 frame_placeholder.image(frame, channels="BGR")
                 progress_bar.progress((i + 1) / total_frames)
             cap.release()
@@ -266,48 +306,24 @@ def image_and_video_analysis_section():
 
     with tab3:
         st.subheader("Analyze from Live Webcam")
-        col1, col2 = st.columns(2)
-        with col1:
-            if st.button("Start Camera", key="start_cam"):
-                st.session_state.run_live_feed = True
-        with col2:
-            if st.button("Stop Camera", key="stop_cam"):
-                st.session_state.run_live_feed = False
+        st.markdown("The video is processed **on this server** using your browser's camera — bounding boxes with Autistic / Non-Autistic labels appear in real time.")
 
 
-        if st.session_state.run_live_feed:
-            st.info("The live camera feed is active. The model will draw predictions on detected faces.")
-            frame_placeholder = st.empty()
-            cap = cv2.VideoCapture(0)
-            while cap.isOpened() and st.session_state.run_live_feed:
-                ret, frame = cap.read()
-                if not ret:
-                    st.error("Failed to grab frame from camera. Please try again.")
-                    break
-                frame, bboxs = face_detector.findFaces(frame, draw=False)
-                if bboxs:
-                    for bbox in bboxs:
-                        x, y, w, h = bbox["bbox"]
-                        face_img = frame[y:y+h, x:x+w]
-                        processed_face = preprocess_face(face_img)
-                        label = "Analyzing..."
-                        color = (255, 255, 255)
-                        if processed_face is not None:
-                            prediction = image_model.predict(processed_face, verbose=0)
-                            prob = prediction[0][0]
-                            if prob > 0.5:
-                                label = f"Autistic ({prob:.1%})"
-                                color = (0, 0, 255)
-                            else:
-                                label = f"Non-Autistic ({(1-prob):.1%})"
-                                color = (0, 255, 0)
-                        cv2.rectangle(frame, (x, y), (x+w, y+h), color, 2)
-                        cv2.putText(frame, label, (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-                frame_placeholder.image(frame, channels="BGR")
-            cap.release()
-            cv2.destroyAllWindows()
-            if not st.session_state.run_live_feed:
-                st.success("Camera feed stopped.")
+        st.info("Your browser will ask for camera permission — click **Allow**. Works on any device opening this link.")
+
+        class _ASDProcessor(VideoProcessorBase):
+            def recv(self, frame):
+                img = frame.to_ndarray(format="bgr24")
+                img, _ = _annotate_frame(img, image_model)
+                return av.VideoFrame.from_ndarray(img, format="bgr24")
+
+        webrtc_streamer(
+            key="asd_live",
+            video_processor_factory=_ASDProcessor,
+            rtc_configuration=_RTC_CONFIG,
+            media_stream_constraints={"video": True, "audio": False},
+            async_processing=True,
+        )
 
 
 

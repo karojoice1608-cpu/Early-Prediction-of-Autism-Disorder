@@ -1,3 +1,14 @@
+---
+title: Autism Early Detection
+emoji: 🧩
+colorFrom: blue
+colorTo: purple
+sdk: streamlit
+sdk_version: 1.58.0
+app_file: app.py
+pinned: false
+---
+
 # 05_ARKS_Early-Prediction-of-Autism-Disorder
 ## Early Prediction of Autism Disorder
 ## Domain: Health Tech
